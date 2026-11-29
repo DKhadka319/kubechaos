@@ -18,9 +18,14 @@ then KubeChaos measures, under different conditions:
   4. Normal traffic        ApacheBench 5,000 requests, 10 at a time  (speed + latency)
   5. Heavy traffic         ApacheBench 20,000 requests, 200 at a time (speed + latency + failures)
   6. Crash                 kill one copy: recovery time + requests that failed meanwhile
+  7. Concurrency sweep     5,000 requests at 1, 50, 100 and 400 at a time
+
+Every single measurement is also saved as the KubeChaos dataset in results/dataset/
+(one row per request, per test run, per crash probe, per memory sample), see DATASET.md.
 
 Usage (in Ubuntu / WSL, inside this folder):
-  python3 kubechaos.py run --tools kind,k3s,microk8s,swarm,nomad
+  python3 kubechaos.py run --tools microk8s,kind,k3s,swarm,nomad --fresh
+  python3 kubechaos.py dataset            (rebuild the dataset zip and data card)
   python3 kubechaos.py dashboard          (second terminal, then open http://localhost:8765)
   python3 kubechaos.py recommend --need edge
   python3 kubechaos.py report
@@ -29,7 +34,7 @@ Usage (in Ubuntu / WSL, inside this folder):
 Written by Dhiraj Khadka for CSCI5306 Course Project Milestone 3 (extends compare.ps1 from M2).
 """
 
-import argparse, json, os, re, signal, statistics, subprocess, sys, time
+import argparse, csv, json, os, platform, re, shutil, signal, statistics, subprocess, sys, threading, time, zipfile
 from datetime import datetime
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from functools import partial
@@ -37,6 +42,8 @@ from functools import partial
 HERE = os.path.dirname(os.path.abspath(__file__))
 RESULTS = os.path.join(HERE, "results")
 ALL_FILE = os.path.join(RESULTS, "all.json")
+DATASET = os.path.join(RESULTS, "dataset")
+GP_MARK = "@@KC-GNUPLOT@@"
 IMAGE = "nginxdemos/hello:plain-text"
 AB_IMAGE = "httpd:alpine"
 CURL_IMAGE = "curlimages/curl"
@@ -158,16 +165,24 @@ def cpu_percent(seconds=10):
 
 def parse_ab(out):
     """Pull speed, latency and failures out of ApacheBench output."""
+    out = out.split(GP_MARK, 1)[0]
     def grab(pattern):
         m = re.search(pattern, out, re.M)
         return float(m.group(1)) if m else None
     return {
         "rps": grab(r"Requests per second:\s+([\d.]+)"),
         "latency_ms": grab(r"Time per request:\s+([\d.]+) \[ms\] \(mean\)"),
+        "p50_ms": grab(r"^\s*50%\s+(\d+)"),
+        "p90_ms": grab(r"^\s*90%\s+(\d+)"),
         "p95_ms": grab(r"^\s*95%\s+(\d+)"),
+        "p99_ms": grab(r"^\s*99%\s+(\d+)"),
+        "max_ms": grab(r"^\s*100%\s+(\d+)"),
+        "time_s": grab(r"Time taken for tests:\s+([\d.]+)"),
+        "kb_s": grab(r"Transfer rate:\s+([\d.]+)"),
         "failed": int(grab(r"Failed requests:\s+(\d+)") or 0)
                   + int(grab(r"Non-2xx responses:\s+(\d+)") or 0),
-        "complete": int(grab(r"Complete requests:\s+(\d+)") or 0),
+        "complete": int(grab(r"Complete requests:\s+(\d+)")
+                        or grab(r"Total of (\d+) requests completed") or 0),
     }
 
 def mean(xs):
@@ -185,6 +200,167 @@ def wait_until(fn, timeout=300, step=0.25):
             return round(time.time() - start, 2)
         time.sleep(step)
     return None
+
+# ---------------------------------------------------------------- dataset
+# Every raw measurement goes into a CSV file the moment it is measured, so a run that stops
+# in the middle still keeps everything measured so far. Column meanings are in DATASET.md.
+
+COLUMNS = {
+    "requests": ["run_id", "tool", "test", "rep", "concurrency", "requests_in_test", "req_index",
+                 "start_epoch_s", "connect_ms", "processing_ms", "total_ms", "wait_ms"],
+    "load_tests": ["run_id", "tool", "test", "rep", "concurrency", "requests_in_test", "started_at",
+                   "duration_s", "rps", "mean_ms", "p50_ms", "p90_ms", "p95_ms", "p99_ms", "max_ms",
+                   "complete", "failed", "transfer_kb_s"],
+    "crash_probes": ["run_id", "tool", "rep", "probe_index", "http_code", "ok", "time_ms",
+                     "approx_elapsed_s", "after_kill"],
+    "crash_events": ["run_id", "tool", "rep", "kill_at_s", "recovery_s", "probes_sent",
+                     "probes_failed", "failed_pct", "load_balancer"],
+    "lifecycle": ["run_id", "tool", "metric", "rep", "value"],
+    "resources": ["run_id", "tool", "phase", "timestamp", "elapsed_s", "tool_mem_mb",
+                  "vm_mem_mb", "vm_cpu_pct"],
+}
+_ds_lock = threading.Lock()
+RUN = {"id": None}
+
+def ds_write(table, rows):
+    """Append rows (dicts) to results/dataset/<table>.csv, writing the header the first time."""
+    if not rows: return
+    os.makedirs(DATASET, exist_ok=True)
+    path = os.path.join(DATASET, table + ".csv")
+    with _ds_lock:
+        new = not os.path.exists(path)
+        with open(path, "a", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=COLUMNS[table], extrasaction="ignore")
+            if new: w.writeheader()
+            for r in rows:
+                w.writerow({"run_id": RUN["id"], **r})
+
+def parse_gnuplot(out):
+    """ApacheBench -g output: one line per request (start time, connect, processing, total, wait)."""
+    rows = []
+    if GP_MARK not in out: return rows
+    for line in out.split(GP_MARK, 1)[1].splitlines():
+        f = line.split("\t")
+        if len(f) == 6 and f[1].strip().isdigit():
+            rows.append((int(f[1]), int(f[2]), int(f[3]), int(f[4]), int(f[5])))
+    rows.sort()                       # ab writes them in a different order, so sort by start time
+    return rows
+
+def ab_shell(n, c, url):
+    """The ApacheBench command, which also prints the per-request timings after a marker line."""
+    return (f"sh -c \"ab -l -r -s 10 -n {n} -c {c} -g /tmp/g.tsv {url}; "
+            f"echo {GP_MARK}; cat /tmp/g.tsv\"")
+
+def save_load_test(key, test, rep_no, n, c, started, out, r):
+    reqs = parse_gnuplot(out)
+    ds_write("requests", [{"tool": key, "test": test, "rep": rep_no, "concurrency": c,
+                           "requests_in_test": n, "req_index": i, "start_epoch_s": q[0],
+                           "connect_ms": q[1], "processing_ms": q[2], "total_ms": q[3],
+                           "wait_ms": q[4]} for i, q in enumerate(reqs, 1)])
+    ds_write("load_tests", [{"tool": key, "test": test, "rep": rep_no, "concurrency": c,
+                             "requests_in_test": n, "started_at": started,
+                             "duration_s": r.get("time_s"), "rps": r.get("rps"),
+                             "mean_ms": r.get("latency_ms"), "p50_ms": r.get("p50_ms"),
+                             "p90_ms": r.get("p90_ms"), "p95_ms": r.get("p95_ms"),
+                             "p99_ms": r.get("p99_ms"), "max_ms": r.get("max_ms"),
+                             "complete": r.get("complete"), "failed": r.get("failed"),
+                             "transfer_kb_s": r.get("kb_s")}])
+    return len(reqs)
+
+def parse_probe(out):
+    """Each probe line is '<http code> <seconds>'; returns a list of (code, ms)."""
+    res = []
+    for line in (out or "").splitlines():
+        f = line.split()
+        if len(f) == 2 and f[0].isdigit():
+            try: res.append((f[0], round(float(f[1]) * 1000, 1)))
+            except ValueError: pass
+    return res
+
+class Sampler(threading.Thread):
+    """Samples the tool's memory, the VM memory and the VM CPU every few seconds during a test."""
+    def __init__(self, key, every=10):
+        super().__init__(daemon=True)
+        self.key, self.every, self.phase = key, every, "start"
+        self.halt = threading.Event(); self.t0 = time.time()
+
+    @staticmethod
+    def cpu_snap():
+        with open("/proc/stat") as f:
+            v = list(map(int, f.readline().split()[1:]))
+        return sum(v), v[3] + v[4]
+
+    def run(self):
+        last = self.cpu_snap()
+        while not self.halt.wait(self.every):
+            try:
+                now = self.cpu_snap()
+                cpu = round(100 * (1 - (now[1] - last[1]) / max(now[0] - last[0], 1)), 1); last = now
+                ds_write("resources", [{"tool": self.key, "phase": self.phase,
+                                        "timestamp": datetime.now().isoformat(timespec="seconds"),
+                                        "elapsed_s": round(time.time() - self.t0, 1),
+                                        "tool_mem_mb": round(footprint_mb(self.key), 1),
+                                        "vm_mem_mb": round(mem_used_mb(), 1), "vm_cpu_pct": cpu}])
+            except Exception:
+                pass
+
+def keep_sudo_alive(stop):
+    """MicroK8s needs sudo; refresh the sudo timestamp so a long run never stops for a password."""
+    while not stop.wait(60):
+        sh("sudo -n -v")
+
+def environment_info(args):
+    def first(cmd):
+        out = sh(cmd, timeout=60).strip().splitlines()
+        return out[0][:200] if out else ""
+    cpu = ""
+    try:
+        with open("/proc/cpuinfo") as f:
+            cpu = next((l.split(":", 1)[1].strip() for l in f if l.startswith("model name")), "")
+    except Exception: pass
+    with open("/proc/meminfo") as f:
+        mem = int(f.readline().split()[1]) // 1024
+    return {"run_id": RUN["id"], "started": datetime.now().isoformat(timespec="seconds"),
+            "cpu_model": cpu, "cpu_cores": os.cpu_count(), "memory_mb": mem,
+            "kernel": platform.release(), "python": platform.python_version(),
+            "docker": first("docker version --format '{{.Server.Version}}'"),
+            "kubectl": first("kubectl version --client 2>/dev/null | head -1"),
+            "kind": first("kind version"), "k3d": first("k3d version | head -1"),
+            "microk8s": first("microk8s version"), "nomad": first("nomad version | head -1"),
+            "app_image": IMAGE, "load_image": AB_IMAGE, "probe_image": CURL_IMAGE,
+            "settings": vars(args)}
+
+def finalize_dataset():
+    """Write the data card (counts per file) and zip the dataset folder into one file."""
+    if not os.path.isdir(DATASET):
+        print("No dataset yet. Run:  python3 kubechaos.py run --fresh"); return
+    counts = {}
+    for t in COLUMNS:
+        path = os.path.join(DATASET, t + ".csv")
+        if os.path.exists(path):
+            with open(path) as f:
+                counts[t] = sum(1 for _ in f) - 1
+    env = {}
+    try:
+        with open(os.path.join(DATASET, "environment.json")) as f: env = json.load(f)
+    except Exception: pass
+    if isinstance(env, list): env = env[-1] if env else {}
+    lines = ["# KubeChaos dataset", "",
+             f"Run id {env.get('run_id', '?')}, made with kubechaos.py on {env.get('cpu_model', '?')} "
+             f"({env.get('cpu_cores', '?')} cores, {env.get('memory_mb', '?')} MB).",
+             "Column meanings are in DATASET.md in the KubeChaos repository.", "",
+             "| File | Rows |", "|---|---|"]
+    lines += [f"| {t}.csv | {n:,} |" for t, n in counts.items()]
+    with open(os.path.join(DATASET, "README.md"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+    here = os.path.join(HERE, "DATASET.md")
+    if os.path.exists(here): shutil.copy(here, os.path.join(DATASET, "DATASET.md"))
+    zpath = os.path.join(RESULTS, f"kubechaos_dataset_{env.get('run_id', 'run')}.zip")
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for name in sorted(os.listdir(DATASET)):
+            z.write(os.path.join(DATASET, name), os.path.join("kubechaos_dataset", name))
+    print("Dataset rows: " + ", ".join(f"{t} {n:,}" for t, n in counts.items()))
+    print(f"Saved {zpath}  ({os.path.getsize(zpath) / 1e6:.1f} MB)")
 
 # ---------------------------------------------------------------- adapters
 # Every tool gets the same set of actions, so the tests below never change.
@@ -315,14 +491,14 @@ class KubeFamily:
 
     def ab(self, n, c, tag):
         sh(f"{self.kc} delete pod ab-{tag} --ignore-not-found")
-        return sh(f"{self.kc} run ab-{tag} --rm -i --restart=Never --image={AB_IMAGE} "
-                  f"-- ab -l -r -s 10 -n {n} -c {c} http://web/", timeout=900)
+        return sh(f"{self.kc} run ab-{tag} --rm -i --restart=Never --image={AB_IMAGE} -- "
+                  + ab_shell(n, c, "http://web/"), timeout=900)
 
     def probe_start(self, count):
         """A tiny client pod that asks for the page every 0.1 s and prints each HTTP code."""
         sh(f"{self.kc} delete pod probe --ignore-not-found --wait=true")
         loop = (f"for i in \\$(seq 1 {count}); do curl -s -o /dev/null -m 1 "
-                f"-w '%{{http_code}}\\n' http://web/; sleep 0.1; done")
+                f"-w '%{{http_code}} %{{time_total}}\\n' http://web/; sleep 0.1; done")
         self.probe = subprocess.Popen(
             f"{self.kc} run probe --rm -i --restart=Never --image={CURL_IMAGE} -- sh -c \"{loop}\"",
             shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -366,13 +542,13 @@ class Swarm:
         sh(f"docker rm -f {cid}")
 
     def ab(self, n, c, tag):
-        return sh(f"docker run --rm --network host {AB_IMAGE} ab -l -r -s 10 -n {n} -c {c} "
-                  f"http://127.0.0.1:8080/", timeout=900)
+        return sh(f"docker run --rm --network host {AB_IMAGE} " + ab_shell(n, c, "http://127.0.0.1:8080/"),
+                  timeout=900)
 
     def probe_start(self, count):
         sh("docker rm -f kc-probe")
         loop = (f"for i in \\$(seq 1 {count}); do curl -s -o /dev/null -m 1 "
-                f"-w '%{{http_code}}\\n' http://127.0.0.1:8080/; sleep 0.1; done")
+                f"-w '%{{http_code}} %{{time_total}}\\n' http://127.0.0.1:8080/; sleep 0.1; done")
         sh(f"docker run -d --name kc-probe --network host {CURL_IMAGE} sh -c \"{loop}\"")
 
     def probe_result(self):
@@ -450,17 +626,17 @@ class Nomad:
 
     def ab(self, n, c, tag):
         if Nomad.url:
-            return sh(f"docker run --rm --network host {AB_IMAGE} ab -l -r -s 10 -n {n} -c {c} "
-                      f"{Nomad.url}", timeout=900)
+            return sh(f"docker run --rm --network host {AB_IMAGE} " + ab_shell(n, c, Nomad.url),
+                      timeout=900)
         target = self.copies()[0]
-        return sh(f"docker run --rm --network container:{target} {AB_IMAGE} ab -l -r -s 10 "
-                  f"-n {n} -c {c} http://127.0.0.1:80/", timeout=900)
+        return sh(f"docker run --rm --network container:{target} {AB_IMAGE} "
+                  + ab_shell(n, c, "http://127.0.0.1:80/"), timeout=900)
 
     def probe_start(self, count):
         if not Nomad.url: return
         sh("docker rm -f kc-probe")
         loop = (f"for i in \\$(seq 1 {count}); do curl -s -o /dev/null -m 1 "
-                f"-w '%{{http_code}}\\n' {Nomad.url}; sleep 0.1; done")
+                f"-w '%{{http_code}} %{{time_total}}\\n' {Nomad.url}; sleep 0.1; done")
         sh(f"docker run -d --name kc-probe --network host {CURL_IMAGE} sh -c \"{loop}\"")
 
     def probe_result(self):
@@ -486,66 +662,114 @@ def measure_idle(key, name):
     mem = round(statistics.median(vals))
     cpu = cpu_percent(10)
     record(key, "memory_mb", mem); record(key, "idle_cpu_pct", cpu)
+    ds_write("lifecycle", [{"tool": key, "metric": "idle_mem_mb", "rep": i + 1, "value": round(v, 1)}
+                           for i, v in enumerate(vals)]
+             + [{"tool": key, "metric": "idle_cpu_pct", "rep": 1, "value": cpu}])
     log(f"{name}: uses about {mem} MB of memory, idle CPU {cpu}%")
 
-def test_tool(key, runs, memory_only=False):
+def test_tool(key, runs, memory_only=False, startup_reps=3, sweep=(1, 50, 100, 400), sweep_runs=3):
     a = adapter(key)
     name = NAMES[key]
     log(f"===== {name} =====")
     set_status(f"Testing {name}")
+    smp = Sampler(key); smp.start()
+    try:
+        _test_tool(a, key, name, runs, memory_only, startup_reps, sweep, sweep_runs, smp)
+    finally:
+        smp.halt.set()
 
-    # 1. Start-up time and memory baseline
-    #    A warm-up start/stop first, so downloading the tool's own images is not counted.
+def _test_tool(a, key, name, runs, memory_only, startup_reps, sweep, sweep_runs, smp):
+    # 1. Start-up time, repeated (warm-up start/stop first, so downloading images is not counted)
     log(f"{name}: warm-up start (downloads the tool's images, not timed)")
     a.start(); a.stop()
-    time.sleep(10)
-    log(f"{name}: starting the orchestrator")
-    t0 = time.time(); a.start(); startup = round(time.time() - t0, 1)
-    record(key, "startup_s", startup)
-    log(f"{name}: ready after {startup} s")
+    times = []
+    for i in range(1, startup_reps + 1):
+        time.sleep(10)
+        log(f"{name}: starting the orchestrator ({i} of {startup_reps})")
+        t0 = time.time(); a.start(); t = round(time.time() - t0, 1)
+        times.append(t)
+        ds_write("lifecycle", [{"tool": key, "metric": "startup_s", "rep": i, "value": t}])
+        log(f"{name}: ready after {t} s")
+        if i < startup_reps: a.stop()
+    record(key, "startup_s", mean(times)); record(key, "startup_sd", sd(times))
 
-    # 2. Deploy time (first deploy pulls the image, so we time the second one)
+    # 2. Deploy time, repeated (first deploy pulls the image, so it is not counted)
+    smp.phase = "deploy"
     log(f"{name}: warm-up deploy (downloads the app image)")
     a.deploy(); a.undeploy()
-    deploy = a.deploy()
-    record(key, "deploy_s", deploy)
-    log(f"{name}: 3 copies running after {deploy} s")
+    deps = []
+    for i in range(1, runs + 1):
+        if i > 1: a.undeploy(); time.sleep(3)
+        d = a.deploy(); deps.append(d)
+        ds_write("lifecycle", [{"tool": key, "metric": "deploy_s", "rep": i, "value": d}])
+    record(key, "deploy_s", mean(deps)); record(key, "deploy_sd", sd(deps))
+    log(f"{name}: 3 copies running, deploy time {mean(deps)} s (mean of {runs})")
 
     # 3. Memory and CPU when idle
+    smp.phase = "idle"
     measure_idle(key, name)
     if memory_only:
         a.stop(); log(f"{name}: memory measured, stopped"); return
 
-    # 4 + 5. Normal and heavy traffic (warm-up run first, not counted)
+    # 4 + 5. Normal and heavy traffic, then the concurrency sweep (warm-up run first, not counted)
     a.ab(1000, 10, "warm")
-    for label, n, c in (("normal", 5000, 10), ("heavy", 20000, 200)):
+    plan = [("normal", 5000, 10, runs), ("heavy", 20000, 200, runs)]
+    plan += [(f"sweep", 5000, c, sweep_runs) for c in sweep]
+    for label, n, c, reps in plan:
+        smp.phase = label
         rs = []
-        for i in range(1, runs + 1):
-            r = parse_ab(a.ab(n, c, f"{label}{i}"))
-            rs.append(r)
-            log(f"{name}: {label} traffic run {i}: {r['rps']} req/s, "
-                f"mean {r['latency_ms']} ms, p95 {r['p95_ms']} ms, failed {r['failed']}")
-        record(key, f"{label}_rps", mean([r["rps"] for r in rs]))
-        record(key, f"{label}_rps_sd", sd([r["rps"] for r in rs]))
-        record(key, f"{label}_latency_ms", mean([r["latency_ms"] for r in rs]))
-        record(key, f"{label}_p95_ms", mean([r["p95_ms"] for r in rs]))
-        record(key, f"{label}_failed", sum(r["failed"] for r in rs))
+        for i in range(1, reps + 1):
+            started = datetime.now().isoformat(timespec="seconds")
+            out = a.ab(n, c, f"{label}{c}r{i}")
+            r = parse_ab(out); rs.append(r)
+            if r["rps"] is None:               # ab gave up (a request hit the 10 s timeout)
+                r["failed"] = n - r["complete"]
+                log(f"{name}: {label} c={c} run {i} stopped early, {r['complete']} of {n} completed")
+            rows = save_load_test(key, label, i, n, c, started, out, r)
+            log(f"{name}: {label} c={c} run {i}: {r['rps']} req/s, "
+                f"mean {r['latency_ms']} ms, p95 {r['p95_ms']} ms, failed {r['failed']} ({rows} rows)")
+        if label in ("normal", "heavy"):
+            record(key, f"{label}_rps", mean([r["rps"] for r in rs]))
+            record(key, f"{label}_rps_sd", sd([r["rps"] for r in rs]))
+            record(key, f"{label}_latency_ms", mean([r["latency_ms"] for r in rs]))
+            record(key, f"{label}_p95_ms", mean([r["p95_ms"] for r in rs]))
+            record(key, f"{label}_p99_ms", mean([r["p99_ms"] for r in rs]))
+            record(key, f"{label}_failed", sum(r["failed"] for r in rs))
+        else:
+            record(key, f"sweep_c{c}_rps", mean([r["rps"] for r in rs]))
+            record(key, f"sweep_c{c}_p95_ms", mean([r["p95_ms"] for r in rs]))
 
     # 6. Crash: kill one copy while a client keeps asking for the page
+    smp.phase = "crash"
     recs, fails, sent = [], 0, 0
     for i in range(1, runs + 1):
         before = a.copies()
         a.probe_start(150)                     # 150 requests, one every 0.1 s (about 15 s)
+        t_probe = time.time()
         time.sleep(2)
+        kill_at = round(time.time() - t_probe, 2)
         a.kill(before[0])
         rec = wait_until(lambda: any(c not in before for c in a.copies())
                          and len(a.copies()) >= 3, 180)
         out = a.probe_result()
         recs.append(rec)
+        probes = parse_probe(out)
+        bad = sum(1 for code, _ in probes if code != "200")
+        elapsed, rows = 0.0, []
+        for j, (code, ms) in enumerate(probes, 1):
+            rows.append({"tool": key, "rep": i, "probe_index": j, "http_code": code,
+                         "ok": int(code == "200"), "time_ms": ms,
+                         "approx_elapsed_s": round(elapsed, 2), "after_kill": int(elapsed >= kill_at)})
+            elapsed += ms / 1000 + 0.1
+        ds_write("crash_probes", rows)
+        ds_write("crash_events", [{"tool": key, "rep": i, "kill_at_s": kill_at, "recovery_s": rec,
+                                   "probes_sent": len(probes) if out is not None else None,
+                                   "probes_failed": bad if out is not None else None,
+                                   "failed_pct": round(100 * bad / len(probes), 2) if probes else None,
+                                   "load_balancer": a.has_lb}])
         if out is not None:
-            codes = [l.strip() for l in out.splitlines() if l.strip().isdigit()]
-            fails += sum(1 for c in codes if c != "200"); sent += len(codes)
-        log(f"{name}: crash {i}: back to 3 copies after {rec} s")
+            fails += bad; sent += len(probes)
+        log(f"{name}: crash {i}: back to 3 copies after {rec} s, {bad} of {len(probes)} probes failed")
         time.sleep(5)
     record(key, "recovery_s", mean(recs)); record(key, "recovery_sd", sd(recs))
     record(key, "crash_failed_pct", round(100 * fails / sent, 2) if sent else None)
@@ -558,6 +782,7 @@ def test_tool(key, runs, memory_only=False):
     record(key, "load_balancer", type(a).has_lb if key == "nomad" else a.has_lb)
 
     # clean up so the next tool starts on an empty machine
+    smp.phase = "stop"
     log(f"{name}: stopping and cleaning up")
     a.stop()
     record(key, "done", True)
@@ -666,12 +891,16 @@ def main():
     p = argparse.ArgumentParser(description="KubeChaos: test, compare and recommend orchestrators")
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run"); r.add_argument("--tools", default="kind,k3s,microk8s,swarm,nomad")
-    r.add_argument("--runs", type=int, default=3)
+    r.add_argument("--runs", type=int, default=10, help="repeats of normal, heavy, deploy and crash tests")
+    r.add_argument("--startup-reps", type=int, default=3, help="how many times to time the start-up")
+    r.add_argument("--sweep", default="1,50,100,400", help="concurrency levels for the sweep ('' to skip)")
+    r.add_argument("--sweep-runs", type=int, default=3)
     r.add_argument("--fresh", action="store_true", help="forget old results first")
     r.add_argument("--memory-only", action="store_true", help="only re-measure start-up, deploy and memory")
     d = sub.add_parser("dashboard"); d.add_argument("--port", type=int, default=8765)
     c = sub.add_parser("recommend"); c.add_argument("--need", choices=list(NEEDS), default="balanced")
     sub.add_parser("report")
+    sub.add_parser("dataset", help="rebuild the dataset zip and data card")
     sub.add_parser("advise", help="ask 6 questions and recommend a tool (same as advisor.py)", add_help=False)
     if len(sys.argv) > 1 and sys.argv[1] == "advise":
         import advisor
@@ -683,19 +912,38 @@ def main():
     os.makedirs(RESULTS, exist_ok=True)
 
     if args.cmd == "run":
-        if args.fresh: save_all({"tools": {}, "log": [], "status": "idle"})
+        if args.fresh:
+            save_all({"tools": {}, "log": [], "status": "idle"})
+            if os.path.isdir(DATASET):
+                os.rename(DATASET, DATASET + "_old_" + datetime.now().strftime("%Y%m%d-%H%M%S"))
+        RUN["id"] = datetime.now().strftime("%Y%m%d-%H%M%S")
+        os.makedirs(DATASET, exist_ok=True)
+        envp = os.path.join(DATASET, "environment.json")
+        envs = []
+        if os.path.exists(envp):
+            with open(envp) as f: envs = json.load(f)
+            envs = envs if isinstance(envs, list) else [envs]
+        envs.append(environment_info(args))
+        with open(envp, "w") as f: json.dump(envs if len(envs) > 1 else envs[0], f, indent=2)
+        sweep = tuple(int(x) for x in args.sweep.split(",") if x.strip())
+        stop_sudo = threading.Event()
+        threading.Thread(target=keep_sudo_alive, args=(stop_sudo,), daemon=True).start()
         for key in args.tools.split(","):
             key = key.strip()
             try:
-                test_tool(key, args.runs, args.memory_only)
+                test_tool(key, args.runs, args.memory_only, args.startup_reps, sweep, args.sweep_runs)
             except Exception as e:
                 log(f"{NAMES.get(key, key)}: ERROR {str(e)[:300]}")
                 try: adapter(key).stop()
                 except Exception: pass
+        stop_sudo.set()
+        finalize_dataset()
         set_status("Finished")
         log("All tests finished. Try:  python3 kubechaos.py recommend --need edge")
     elif args.cmd == "dashboard":
         dashboard(args.port)
+    elif args.cmd == "dataset":
+        finalize_dataset()
     elif args.cmd == "recommend":
         recommend(args.need)
     else:

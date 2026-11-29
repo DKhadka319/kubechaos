@@ -13,6 +13,7 @@ Three parts:
 | Benchmark | `kubechaos.py run` | Start-up, deploy, memory, speed, latency, crash recovery for each tool |
 | Live dashboard | `kubechaos.py dashboard` | Charts that update while the tests run (http://localhost:8765/dashboard.html) |
 | Advisor | `advisor.py` and `site/index.html` | Asks 6 questions about your project and recommends a tool, with reasons |
+| Dataset | `results/dataset/`, `analyze_dataset.py` | Every raw measurement as CSV, plus tables and figures |
 
 ## Just want advice? (no install)
 
@@ -48,6 +49,23 @@ python3 kubechaos.py dashboard          # in a second terminal
 python3 kubechaos.py report             # table + results/results.csv
 python3 kubechaos.py advise             # advice from YOUR numbers
 python3 build_site.py results/all.json  # rebuild the website with your numbers
+```
+
+## The KubeChaos dataset
+
+Every benchmark run also saves every single measurement as CSV files in `results/dataset/`
+(one row per HTTP request, per test run, per crash probe and per memory sample) and packs them
+into `results/kubechaos_dataset_<run_id>.zip`. The files and columns are described in
+[DATASET.md](DATASET.md).
+
+The dataset from my own run on 29 November 2026 (1,553,042 rows, ten repeats of every test) is
+included as `results/kubechaos_dataset_20261129-111230.zip`, and `analysis/` holds the tables
+and figures made from it.
+
+```
+python3 kubechaos.py run --tools microk8s,kind,k3s,swarm,nomad --fresh   # about 1 hour
+pip install pandas matplotlib
+python3 analyze_dataset.py results/dataset                               # tables + figures in analysis/
 ```
 
 ## Publish the website on GitHub Pages

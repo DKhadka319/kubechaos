@@ -1,5 +1,5 @@
 {
- "version": "your own results (results/all.json)",
+ "version": "KubeChaos run 2026-11-29 (10 repeats)",
  "tools": {
   "kubernetes": {
    "name": "Kubernetes",
@@ -39,53 +39,53 @@
  },
  "measured": {
   "kubernetes": {
-   "startup_s": 74.4,
-   "deploy_s": 7.17,
-   "memory_mb": 886,
-   "normal_rps": 5588.9,
-   "heavy_rps": 5474.24,
-   "heavy_p95_ms": 48.0,
-   "recovery_s": 2.21,
-   "crash_failed_pct": 0.0
+   "startup_s": 53.27,
+   "deploy_s": 3.07,
+   "memory_mb": 926,
+   "normal_rps": 5957.49,
+   "heavy_rps": 6198.96,
+   "heavy_p95_ms": 41.7,
+   "recovery_s": 1.59,
+   "crash_failed_pct": 0.2
   },
   "k3s": {
-   "startup_s": 74.0,
-   "deploy_s": 2.59,
-   "memory_mb": 1087,
-   "normal_rps": 3631.86,
-   "heavy_rps": 3561.1,
-   "heavy_p95_ms": 73.67,
-   "recovery_s": 2.25,
+   "startup_s": 59.33,
+   "deploy_s": 3.88,
+   "memory_mb": 1106,
+   "normal_rps": 4604.24,
+   "heavy_rps": 5010.69,
+   "heavy_p95_ms": 52.4,
+   "recovery_s": 1.85,
    "crash_failed_pct": 0.0
   },
   "microk8s": {
-   "startup_s": 30.4,
-   "deploy_s": 2.2,
-   "memory_mb": 1236,
-   "normal_rps": 7121.22,
-   "heavy_rps": 7416.58,
-   "heavy_p95_ms": 32.33,
-   "recovery_s": 1.86,
-   "crash_failed_pct": 0.0
+   "startup_s": 30.37,
+   "deploy_s": 2.26,
+   "memory_mb": 1296,
+   "normal_rps": 7456.16,
+   "heavy_rps": 8920.14,
+   "heavy_p95_ms": 28.3,
+   "recovery_s": 2.35,
+   "crash_failed_pct": 0.14
   },
   "swarm": {
-   "startup_s": 0.7,
-   "deploy_s": 1.37,
+   "startup_s": 0.67,
+   "deploy_s": 1.28,
    "memory_mb": 43,
-   "normal_rps": 4703.84,
-   "heavy_rps": 4742.32,
-   "heavy_p95_ms": 57.67,
-   "recovery_s": 5.91,
-   "crash_failed_pct": 0.44
+   "normal_rps": 4272.54,
+   "heavy_rps": 4470.84,
+   "heavy_p95_ms": 55.2,
+   "recovery_s": 5.82,
+   "crash_failed_pct": 0.07
   },
   "nomad": {
-   "startup_s": 4.3,
-   "deploy_s": 1.77,
-   "memory_mb": 174,
-   "normal_rps": 3945.8,
-   "heavy_rps": 5127.71,
-   "heavy_p95_ms": 49.67,
-   "recovery_s": 22.08,
+   "startup_s": 4.2,
+   "deploy_s": 1.29,
+   "memory_mb": 180,
+   "normal_rps": 4048.81,
+   "heavy_rps": 4641.71,
+   "heavy_p95_ms": 55.5,
+   "recovery_s": 34.04,
    "crash_failed_pct": 0.0
   }
  },
