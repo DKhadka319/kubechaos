@@ -58,12 +58,8 @@ Every benchmark run also saves every single measurement as CSV files in `results
 into `results/kubechaos_dataset_<run_id>.zip`. The files and columns are described in
 [DATASET.md](DATASET.md).
 
-The dataset from my own run on 29 November 2026 (1,553,042 rows, ten repeats of every test) is
-included as `results/kubechaos_dataset_20261129-111230.zip`, and `analysis/` holds the tables
-and figures made from it.
-
 ```
-python3 kubechaos.py run --tools microk8s,kind,k3s,swarm,nomad --fresh   # about 1 hour
+python3 kubechaos.py run --tools microk8s,kind,k3s,swarm,nomad --fresh   # about 2 hours
 pip install pandas matplotlib
 python3 analyze_dataset.py results/dataset                               # tables + figures in analysis/
 ```
@@ -84,4 +80,3 @@ The `docs/` folder holds a copy of the website. In the repository go to Settings
 ```
 
 Written for CSCI5306 (Computer Networks) Course Project Milestone 3, Texas A&M University-San Antonio.
-
